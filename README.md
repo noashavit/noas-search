@@ -96,3 +96,7 @@ You'll need a SerpAPI key to get results for your searches.
 ## Built by
 
 [Noa Shavit](https://www.linkedin.com/in/noashavit), product marketer and AI builder based in San Francisco.
+
+## License
+
+MIT. See [LICENSE](LICENSE) for details.
