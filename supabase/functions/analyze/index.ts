@@ -70,9 +70,25 @@ ${socialData}`;
     }
 
     const data = await response.json();
-    const summary = data.choices?.[0]?.message?.content || "Unable to generate summary.";
+    // The gateway can split the reply across several choices or content parts. Join them all.
+    const choices = Array.isArray(data.choices) ? data.choices : [];
+    const text = choices
+      .map((c: any) => {
+        const content = c?.message?.content;
+        if (typeof content === "string") return content;
+        if (Array.isArray(content)) return content.map((p: any) => p?.text ?? "").join("");
+        return "";
+      })
+      .join("");
+    const summary = text.trim() || "Unable to generate summary.";
+    const meta = {
+      choices: choices.length,
+      finish_reasons: choices.map((c: any) => c?.finish_reason),
+      usage: data.usage,
+    };
+    console.log("Analyze meta:", JSON.stringify(meta));
 
-    return new Response(JSON.stringify({ summary }), {
+    return new Response(JSON.stringify({ summary, meta }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
