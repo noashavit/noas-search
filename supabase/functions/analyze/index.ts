@@ -1,10 +1,24 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { GatewayError, streamResponse } from "npm:@lovable.dev/ai-gateway@0.3.3";
+import type {} from "../_shared/ai-gateway/models.d.ts";
+import { z } from "npm:zod@3.25.76";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
-};
+const resultSchema = z.object({
+  title: z.string(),
+  snippet: z.string(),
+  link: z.string().url(),
+});
+const bodySchema = z.object({
+  query: z.string().trim().min(1).max(1000),
+  searchType: z.enum(["topic", "person"]).default("topic"),
+  google: z.array(resultSchema).max(100).default([]),
+  linkedin: z.array(resultSchema).max(100).default([]),
+  trends: z.array(z.object({
+    date: z.string(),
+    values: z.array(z.object({ extracted_value: z.number() })),
+  })).max(1000).default([]),
+});
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -12,10 +26,13 @@ serve(async (req) => {
   }
 
   try {
-    const { query, searchType, google, trends, linkedin } = await req.json();
-
-    const apiKey = Deno.env.get("LOVABLE_API_KEY");
-    if (!apiKey) throw new Error("LOVABLE_API_KEY not configured");
+    const parsed = bodySchema.safeParse(await req.json());
+    if (!parsed.success) {
+      return new Response(JSON.stringify({ error: parsed.error.flatten().fieldErrors }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const { query, searchType, google, trends, linkedin } = parsed.data;
 
     const isPerson = searchType === "person";
 
@@ -28,7 +45,7 @@ serve(async (req) => {
       : `3. **Recent Activity** — Note the absence of recent social media activity.`;
 
     const socialData = (linkedin && linkedin.length > 0)
-      ? `LinkedIn Posts: ${JSON.stringify(linkedin?.slice(0, 5)?.map((p: any) => ({ title: p.title, snippet: p.snippet, link: p.link })))}`
+      ? `LinkedIn Posts: ${JSON.stringify(linkedin.slice(0, 5).map((p) => ({ title: p.title, snippet: p.snippet, link: p.link })))}`
       : `No social media posts found.`;
 
     const prompt = `You are a senior market/reputation analyst. Given SERP data for the query "${query}", write a concise analyst briefing (3-5 short paragraphs, ~200 words total).
@@ -42,59 +59,41 @@ ${socialSection}
 IMPORTANT: ${linkInstruction} Use plain language, be specific about data points, and highlight anything unusual or noteworthy.
 
 DATA:
-Top Google Results: ${JSON.stringify(google?.slice(0, 5)?.map((r: any) => ({ title: r.title, snippet: r.snippet, link: r.link })))}
+Top Google Results: ${JSON.stringify(google.slice(0, 5).map((r) => ({ title: r.title, snippet: r.snippet, link: r.link })))}
 
-Google Trends (monthly interest values): ${JSON.stringify(trends?.slice(-6)?.map((t: any) => ({ date: t.date, value: t.values?.[0]?.extracted_value })))}
+Google Trends (monthly interest values): ${JSON.stringify(trends.slice(-6).map((t) => ({ date: t.date, value: t.values?.[0]?.extracted_value })))}
 
 ${socialData}`;
 
-    const response = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "google/gemini-2.5-flash",
-        messages: [
-          { role: "system", content: "You are a concise, data-driven analyst. Write in markdown. Be specific and avoid filler." },
-          { role: "user", content: prompt },
-        ],
-        max_tokens: 4000,
-      }),
+    const response = await streamResponse({
+      model: "openai/gpt-6-astra",
+      instructions: "You are a concise, data-driven analyst. Write in markdown. Be specific and avoid filler.",
+      input: [{ role: "user", content: prompt }],
     });
 
-    if (!response.ok) {
-      const err = await response.text();
-      throw new Error(`AI request failed: ${response.status} ${err}`);
+    let text = "";
+    let refusal = false;
+    let meta = {};
+    // Consume the native stream fully while preserving the client's JSON response.
+    for await (const event of response) {
+      if (event.type === "response.output_text.delta") text += event.delta;
+      if (event.type === "response.refusal.done") refusal = true;
+      if (event.type === "response.completed") {
+        meta = { response_id: event.response.id, status: event.response.status, usage: event.response.usage };
+      }
     }
-
-    const data = await response.json();
-    // The gateway can split the reply across several choices or content parts. Join them all.
-    const choices = Array.isArray(data.choices) ? data.choices : [];
-    const text = choices
-      .map((c: any) => {
-        const content = c?.message?.content;
-        if (typeof content === "string") return content;
-        if (Array.isArray(content)) return content.map((p: any) => p?.text ?? "").join("");
-        return "";
-      })
-      .join("");
-    const summary = text.trim() || "Unable to generate summary.";
-    const meta = {
-      choices: choices.length,
-      finish_reasons: choices.map((c: any) => c?.finish_reason),
-      usage: data.usage,
-    };
+    const summary = refusal ? "The model declined to generate this summary." : text.trim() || "Unable to generate summary.";
     console.log("Analyze meta:", JSON.stringify(meta));
 
     return new Response(JSON.stringify({ summary, meta }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
-    console.error("Analyze error:", error);
+    console.error("Analyze error:", error instanceof GatewayError ? error.toJSON() : error);
     return new Response(
-      JSON.stringify({ error: error.message || "Internal server error" }),
+      JSON.stringify({ error: error instanceof GatewayError
+        ? "Unable to generate analysis. Please try again later."
+        : "Internal server error" }),
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
