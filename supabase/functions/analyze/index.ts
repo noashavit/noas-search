@@ -60,7 +60,7 @@ ${socialData}`;
           { role: "system", content: "You are a concise, data-driven analyst. Write in markdown. Be specific and avoid filler." },
           { role: "user", content: prompt },
         ],
-        max_tokens: 600,
+        max_tokens: 4000,
       }),
     });
 
